@@ -14,6 +14,8 @@
 
 #include "speech_agent_tts/speech_agent_tts.h"
 
+#include <algorithm>
+
 #include <alsa/asoundlib.h>
 
 #include <string>
@@ -42,7 +44,7 @@ SpeechAgentTTSNode::SpeechAgentTTSNode(rclcpp::Node::SharedPtr& nh) : nh_(nh) {
   speaker_device_->format = SND_PCM_FORMAT_S16;
   speaker_device_->direct = SND_PCM_STREAM_PLAYBACK;
   speaker_device_->rate = 16000;
-  speaker_device_->channels = 8;
+  speaker_device_->channels = kChannels;
   speaker_device_->buffer_time = 0;  // use default buffer time
   speaker_device_->nperiods = 8;
   speaker_device_->period_size = 1024;
@@ -144,17 +146,21 @@ void SpeechAgentTTSNode::MessageCallback(const std_msgs::msg::String::SharedPtr 
 void SpeechAgentTTSNode::TtsDataCallback(const void* pcm_data, size_t pcm_len, int is_end, void* user_data) {
   SpeechAgentTTSNode* self = static_cast<SpeechAgentTTSNode*>(user_data);
   std::lock_guard<std::mutex> playback_lock(self->playback_mutex_);
-  std::unique_ptr<int16_t[]> pcm_data_int16 = std::make_unique<int16_t[]>(pcm_len / sizeof(int16_t));
-  std::memcpy(pcm_data_int16.get(), pcm_data, pcm_len);
-  if (self->playback_queue_.size() >= kMaxPlaybackQueueSize) {
-    // Discard the oldest PCM data if the queue size exceeds the limit
-    self->playback_queue_.pop();
+
+  const size_t samples = (pcm_data != nullptr) ? pcm_len / sizeof(int16_t) : 0;
+  if (samples > 0) {
+    auto pcm = std::make_unique<int16_t[]>(samples);
+    std::memcpy(pcm.get(), pcm_data, samples * sizeof(int16_t));
+    if (self->playback_queue_.size() >= kMaxPlaybackQueueSize) {
+      self->playback_queue_.pop();
+    }
+    self->playback_queue_.push(std::make_pair(std::move(pcm), samples));
   }
-  self->playback_queue_.push(std::make_pair(std::move(pcm_data_int16), pcm_len/sizeof(int16_t)));
-  self->cv_playback_.notify_one();
   if (is_end) {
+    self->flush_pending_ = true;
     RCLCPP_INFO(self->nh_->get_logger(), "[TTS] synthesis complete, total");
   }
+  self->cv_playback_.notify_one();
 }
 
 void SpeechAgentTTSNode::ProcessMessages() {
@@ -190,75 +196,104 @@ void SpeechAgentTTSNode::ProcessMessages() {
   }
 }
 
+void SpeechAgentTTSNode::Fill8ch(std::vector<int16_t>& dst, const int16_t* mono, size_t frames) {
+  size_t idx = 0;
+  for (size_t f = 0; f < frames; f++) {
+    std::fill_n(&dst[idx], kChannels, mono[f]);
+    idx += kChannels;
+  }
+}
+
+void SpeechAgentTTSNode::WritePeriod(const int16_t* buf, size_t frames) {
+  size_t written = 0;
+  int retries = 0;
+  while (written < frames) {
+    snd_pcm_sframes_t n = alsa_device_write(
+        speaker_device_, const_cast<int16_t*>(buf + written * kChannels), frames - written);
+    if ((n == -EPIPE || n == -EINTR) && retries++ < kMaxWriteRetries) {
+      if (n == -EPIPE) {
+        snd_pcm_prepare(speaker_device_->handle);
+      }
+      continue;
+    }
+    if (n <= 0) {
+      RCLCPP_WARN(nh_->get_logger(), "alsa write err:%s",
+                  n < 0 ? snd_strerror(n) : "no progress");
+      return;
+    }
+    written += static_cast<size_t>(n);
+    retries = 0;
+  }
+}
+
+// S600 的 I2S DMA 要求每次写入的 period 长度必须 64 字节对齐：
+void SpeechAgentTTSNode::PumpAccumulator(std::vector<int16_t>& buf_8ch) {
+  const size_t period = speaker_device_->period_size;
+  size_t pos = 0;
+  while (acc_mono_.size() - pos >= period) {
+    Fill8ch(buf_8ch, &acc_mono_[pos], period);
+    WritePeriod(buf_8ch.data(), period);
+    pos += period;
+  }
+  acc_mono_.erase(acc_mono_.begin(), acc_mono_.begin() + pos);
+}
+
+void SpeechAgentTTSNode::FlushTail(std::vector<int16_t>& buf_8ch) {
+  if (acc_mono_.empty()) {
+    return;
+  }
+  PumpAccumulator(buf_8ch);
+  if (acc_mono_.empty()) {
+    return;
+  }
+  const size_t period = speaker_device_->period_size;
+  acc_mono_.resize(period, 0);
+  Fill8ch(buf_8ch, acc_mono_.data(), period);
+  WritePeriod(buf_8ch.data(), period);
+  acc_mono_.clear();
+}
+
 void SpeechAgentTTSNode::PlaybackMessages() {
+  const size_t period = speaker_device_->period_size;
+  if (period == 0) {
+    RCLCPP_ERROR(nh_->get_logger(), "invalid period_size, playback disabled");
+    return;
+  }
   snd_pcm_prepare(speaker_device_->handle);
 
-  // 固定单周期8通道缓冲，全程只分配一次，无动态扩容
-  const size_t period_frames = speaker_device_->period_size;
-  const size_t buf_8ch_samples = period_frames * 8;
-  std::vector<int16_t> buf_8ch(buf_8ch_samples, 0);
+  std::vector<int16_t> buf_8ch(period * kChannels);
+  acc_mono_.clear();
+  acc_mono_.reserve(period * 2);
 
   while (rclcpp::ok()) {
     std::unique_lock<std::mutex> lock(playback_mutex_);
-    cv_playback_.wait(
-        lock, [this] { return !playback_queue_.empty() || stop_playback_; });
-
-    if (stop_playback_ && playback_queue_.empty()) {
+    cv_playback_.wait(lock, [this] {
+      return !playback_queue_.empty() || flush_pending_ || stop_playback_;
+    });
+    if (stop_playback_ && playback_queue_.empty() && !flush_pending_) {
       break;
     }
 
-    // 批量取出当前队列所有数据，取出后立即解锁，耗时运算不再持有锁
-    std::vector<std::pair<std::unique_ptr<int16_t[]>, size_t>> pending_list;
+    std::vector<PcmChunk> pending;
     while (!playback_queue_.empty()) {
-      pending_list.emplace_back(std::move(playback_queue_.front()));
+      pending.emplace_back(std::move(playback_queue_.front()));
       playback_queue_.pop();
     }
+    const bool need_flush = flush_pending_;
+    flush_pending_ = false;
     lock.unlock();
 
-    // 遍历每一段单通道TTS PCM
-    for (auto& item : pending_list) {
-      std::unique_ptr<int16_t[]> mono_data = std::move(item.first);
-      const size_t mono_sample_cnt = item.second;
-      int16_t* mono_ptr = mono_data.get();
-      size_t read_pos = 0;
-
-      // 分段流式转8通道交错并写入声卡
-      while (read_pos < mono_sample_cnt) {
-        // 当前周期最多处理多少单声道帧
-        size_t curr_frames = std::min(period_frames, mono_sample_cnt - read_pos);
-        size_t buf_idx = 0;
-
-        // 填充8通道交错缓冲
-        for (size_t f = 0; f < curr_frames; f++) {
-          int16_t val = mono_ptr[read_pos + f];
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-          buf_8ch[buf_idx++] = val;
-        }
-
-        // 调用原有alsa写入接口
-        snd_pcm_sframes_t ret_write = alsa_device_write(speaker_device_, buf_8ch.data(), curr_frames);
-        if (ret_write < 0) {
-          if (ret_write == -EPIPE) {
-            RCLCPP_WARN(nh_->get_logger(), "play underrun recover");
-            snd_pcm_prepare(speaker_device_->handle);
-            ret_write = alsa_device_write(speaker_device_, buf_8ch.data(), curr_frames);
-            if (ret_write < 0) {
-              RCLCPP_WARN(nh_->get_logger(), "alsa write retry err:%s", snd_strerror(ret_write));
-            }
-          } else {
-            RCLCPP_WARN(nh_->get_logger(), "alsa write err:%s", snd_strerror(ret_write));
-          }
-        }
-        read_pos += curr_frames;
-      }
+    for (auto& chunk : pending) {
+      acc_mono_.insert(acc_mono_.end(),
+                       chunk.first.get(), chunk.first.get() + chunk.second);
+      chunk.first.reset();
+      PumpAccumulator(buf_8ch);
+    }
+    if (need_flush) {
+      FlushTail(buf_8ch);
     }
   }
+  acc_mono_.clear();
   snd_pcm_drop(speaker_device_->handle);
 }
 

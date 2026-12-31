@@ -61,13 +61,27 @@ class SpeechAgentTTSNode {
 
   void PlaybackMessages();
 
+  static void Fill8ch(std::vector<int16_t>& dst, const int16_t* mono, size_t frames);
+
+  void WritePeriod(const int16_t* buf, size_t frames);
+
+  void PumpAccumulator(std::vector<int16_t>& buf_8ch);
+
+  void FlushTail(std::vector<int16_t>& buf_8ch);
+
   void StopPlayback();
 
   std::queue<std_msgs::msg::String::SharedPtr> message_queue_;
   std::mutex mutex_;
   std::condition_variable cv_;
 
-  std::queue<std::pair<std::unique_ptr<int16_t[]>, size_t>> playback_queue_;
+  std::vector<int16_t> acc_mono_;
+
+  using PcmChunk = std::pair<std::unique_ptr<int16_t[]>, size_t>;
+
+  std::queue<PcmChunk> playback_queue_;
+
+  bool flush_pending_{false};
   std::mutex playback_mutex_;
   std::condition_variable cv_playback_;
 
@@ -75,8 +89,11 @@ class SpeechAgentTTSNode {
   std::thread processing_thread_;
   std::thread playback_thread_;
 
+  static constexpr size_t kChannels = 8;
+
   static constexpr size_t kMaxMessageQueueSize = 10;
   static constexpr size_t kMaxPlaybackQueueSize = 1000;
+  static constexpr int kMaxWriteRetries = 3;
 
   sa_tts_handle tts_handle_{nullptr};
   alsa_device_t* speaker_device_{nullptr};
