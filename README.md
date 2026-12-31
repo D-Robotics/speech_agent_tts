@@ -37,7 +37,7 @@ As shown above, the audio card is correctly installed. Card 0 is the audio card,
 The resource package is downloaded automatically during the build. To download it manually, run the following command to place the resource package in the project root directory before building:
 
 ```bash
-wget https://archive.d-robotics.cc/TogetheROS/files/speech_solution/speech_agent_tts/speech_agent_tts_v1.0.0.tar.gz
+wget https://archive.d-robotics.cc/TogetheROS/files/speech_solution/speech_agent_tts/speech_agent_tts_v1.1.0.tar.gz
 ```
 
 - Build:
